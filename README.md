@@ -1,46 +1,45 @@
 # Lab 6：进程管理与时钟抢占调度
 
-从 Lab 5 的单进程演进为16槽PCB数组、启动核运行的多进程轮转调度器。实现深拷贝 `fork`、阻塞 `wait/sleep`、僵尸退出与回收、孤儿收养和用户态时钟抢占。0号进程完成演示后持续睡眠，内核继续处理UART与时钟。
+Seele 在启动核上轮转调度 16 个 PCB 槽中的进程，支持深拷贝 `fork`、阻塞 `wait` 和 `sleep`、僵尸回收及孤儿收养。用户态时钟中断使没有系统调用的计算进程也能让出 CPU。PID 0 完成演示后持续睡眠，内核继续处理串口和时钟。
 
-详细任务、实现过程和操作系统知识见 [Lab 6实验报告](docs/lab-6-report.md)。规格入口为 [design.yaml](design.yaml)、[进程合同](modules/process.yaml)、[进程内存合同](modules/process-memory.yaml)、[Lab 6增量](patches/lab6.yaml)。实验依据是课程 `lab-6.pptx` 全8页；容量、ABI编号及孤儿策略是本项目的实现选择。
+容量、ABI 和孤儿收养策略依据课件与项目接口制定。见 [实验报告](docs/lab-6-report.md) · [系统设计](design.yaml) · [进程规格](modules/process.yaml) · [进程内存规格](modules/process-memory.yaml) · [Lab 6 规格](patches/lab6.yaml)。
 
-## 实现
+## 调度与进程生命周期
 
-- PCB状态为 UNUSED/RUNNABLE/RUNNING/SLEEPING/ZOMBIE，另有仅用于未发布分配的 USED 状态；PID与数组槽分离。
-- 创建只发布RUNNABLE，由调度器在启动栈上循环选择；`swtch` 保存ra/sp/s0-s11，恢复各进程的内核继续点。
-- 每进程拥有私有代码、数据、单页用户栈、trapframe、页表、内核栈和堆页面；每个内核栈有唯一别名与guard页。
-- fork深拷贝用户帧和堆空闲链表，子进程saved a0=0，父进程获得子PID；失败完整回滚。
-- wait阻塞在父PCB通道，exit保留僵尸并唤醒父进程；由其他栈回收资源。孤儿由PID0收养。
-- sleep阻塞在owner tick通道；到期变为RUNNABLE。用户时钟中断处理后yield，CPU密集进程也会被轮换。
+```text
+main → proc_make_first → proc_scheduler
+     → 选择 RUNNABLE → swtch → trap_user_return → U-mode
+     → ecall 或时钟中断 → trampoline → 用户陷阱处理
+     → 阻塞、退出或让出 → swtch → 调度器
+```
+
+- PCB 以 `UNUSED`、`USED`、`RUNNABLE`、`RUNNING`、`SLEEPING`、`ZOMBIE` 表示状态，`USED` 用于尚未发布的进程。PID 与槽号分离。调度器从启动栈选择可运行进程，`swtch` 保存 `ra/sp/s0–s11`。每槽内核栈有独立别名和保护页。
+- `fork` 深拷贝用户代码、数据、单页栈、堆及空闲链表，为子进程建立独立页表、trapframe 和内核栈。成功后发布子进程，失败时销毁未发布的资源。
+- `wait` 在父 PCB 的等待通道上阻塞。子进程 `exit` 进入僵尸态并唤醒父进程，父进程从自己的内核栈回收资源。PID 0 收养孤儿。
+- `sleep` 在启动核的时钟通道等待，达到期限后回到 `RUNNABLE`。每个用户态时钟节拍可触发轮转，内核态时钟只计数和唤醒。启动核关中断期间修改进程状态和睡眠条件，其他核继续服务设备。
 
 ## 系统调用
 
-沿用a7编号、a0-a2参数、a0返回。原write/getpid/ticks/exit/mmap/munmap为1–6。
+`a7` 传编号，`a0–a2` 传参数，`a0` 返回。`write/getpid/ticks/exit/mmap/munmap` 沿用编号 1–6。
 
-| 编号 | 接口 | 结果 |
+| 编号 | 调用 | 结果 |
 | --- | --- | --- |
-| 7 | fork() | 父返回子PID，子返回0；-11容量不足，-12资源不足 |
-| 8 | wait(status_va) | 返回一个子PID，向可写用户地址写int32状态；0忽略状态；-10无子进程，-14非法指针 |
-| 9 | sleep(ticks) | 100Hz owner时钟的已处理节拍；0让出CPU；超过0x7fffffff返回-22 |
-| 10 | yield() | 主动让出CPU，恢复后返回0 |
+| 7 | `fork()` | 父进程返回子 PID，子进程返回 0。槽用尽返回 `-11`，资源不足返回 `-12` |
+| 8 | `wait(status_va)` | 返回子 PID，把 32 位状态写入可写用户地址。传 0 可忽略状态。无子进程返回 `-10`，地址无效返回 `-14` |
+| 9 | `sleep(ticks)` | 以启动核 100 Hz 时钟已处理的节拍为单位。传 0 让出 CPU，超过 `0x7fffffff` 返回 `-22` |
+| 10 | `yield()` | 主动让出 CPU，恢复后返回 0 |
 
-exit(4)使子进程进入僵尸态；PID0调用exit返回-1并继续运行。用户故障使子进程以-1退出；PID0故障属于致命错误。
+子进程因用户故障退出时，父进程读到状态 `-1`。PID 0 调用 `exit` 返回 `-1` 并继续运行，PID 0 发生故障时内核报告致命错误。`wait` 先验证完整输出范围，无效地址会保留僵尸供后续回收。
 
-## 构建与验收
+## 构建与运行
 
 ```bash
 cd ~/Work/Seele
 make CONFIG=riscv64-qemu-virt-sbi build
 make CONFIG=riscv64-qemu-virt-sbi run
-# Ctrl-A，松开后按 X 退出
-python3 tools/test_lab6.py
-python3 tools/test_lab6.py --extended
-make CONFIG=riscv64-visionfive2-uboot build image
 ```
 
-本分支使用 `test_lab6.py`；Lab4/5脚本保留历史单进程退出预期，分别在对应历史分支运行。扩展验收会临时编辑init/main/page/proc，测试期间避免同时编辑这些文件；finally恢复原字节、核对SHA-256并重建。
-
-正式程序输出示例：
+正式演示显示父进程在计算子进程运行期间恢复，并完成 32 轮 `fork/wait`。按 **Ctrl-A**，松开后按 **X** 退出 QEMU。
 
 ```text
 HEAP PASS: zero, split, merge, reuse, errors, 256 cycles
@@ -54,28 +53,19 @@ LIFECYCLE PASS: 32 fork/wait cycles
 LAB6 PASS: init pid 0 remains alive
 ```
 
-![QEMU真实进程管理运行画面](pictures/lab6-process-management.png)
+![QEMU 进程管理运行画面](pictures/lab6-process-management.png)
 
-## 已验证结果
+## 验证结果
 
-- 正式用户程序：原256堆循环、4096寄存器往返、fork隔离、退出状态、睡眠、2亿轮无syscall计算期间抢占、32轮fork/wait。
-- 扩展：先exit/先wait、存活与僵尸孤儿、两次无条件fork产生4进程、错峰睡眠、跨页状态、16槽耗尽与复用、yield。
-- 两个CPU密集子进程保持全部非计数整数寄存器及栈，临时计数证明多次抢占；5类用户故障转僵尸且父进程回收后继续运行。
-- fork全部16个页分配失败点、128节点完全耗尽与部分链表复制失败、深拷贝逐字节/权限/物理独立性、跨页copyout全范围验证与回收计数通过。
-- 用户等待和计算期间UART正常；各场景完成后5777字节逐字节回显；owner-only UART路由通过。
-- 两平台严格全量构建通过，入口分别为 `0x80200000` 和 `0x40200000`。VF2 FIT 的内核载荷为 24972 字节。
-- 2026-11-10，VisionFive 2 V1.3B 实机运行正式 Lab 6。四核共享 Sv39 根页表 `0x4021a000`，正式用户程序的 fork/wait、睡眠唤醒、时钟抢占及 32 轮进程回收全部通过。UART 1153 字节输入得到预期的 1155 字节回显。见 [实机启动日志](docs/lab-6-evidence/vf2-boot-2026-11-10.txt) 和 [验收结果](docs/lab-6-evidence/vf2-result-2026-11-10.json)。
-- 精选日志、恢复哈希与结果见 [docs/lab-6-evidence](docs/lab-6-evidence)。
-
-## 架构与范围
-
-```text
-main → proc_make_first → proc_scheduler
-  → 选择RUNNABLE → swtch(scheduler, process) → trap_user_return → U-mode
-  → ecall / timer → trampoline → 用户陷阱处理
-  → fork / wait / sleep / exit / yield → swtch(process, scheduler)
+```bash
+python3 tools/test_lab6.py
+python3 tools/test_lab6.py --extended
+make CONFIG=riscv64-visionfive2-uboot build image
 ```
 
-所有用户进程固定在启动核运行，其他核服务设备；PCB/父子关系/睡眠条件在owner关中断期间修改，因此没有跨核进程表竞争。内核处理期间不可抢占，用户态时钟以1个tick为轮换单位。支持SMP用户并行、进程迁移或内核抢占时，需要补进程锁、等待条件锁和远程TLB失效。当前使用立即深拷贝，保留exec、COW、文件系统和浮点/向量上下文给后续扩展。
+- QEMU 正式程序通过 256 轮堆分配、4096 次寄存器往返、`fork` 隔离、睡眠唤醒、两亿轮纯计算期间的抢占及进程回收。各测试场景结束后，5777 字节 UART 回显逐字节匹配。限定路由到启动核时也能回显。
+- 扩展验收覆盖先 `exit`、先 `wait`、两类孤儿、跨页状态复制、16 槽耗尽与复用和 5 类用户故障。两个纯计算子进程多次被抢占，非计数整数寄存器及栈保持正确。`fork` 的 16 个页分配失败点、128 节点耗尽和部分链表复制失败均恢复资源计数。见 [验收证据](docs/lab-6-evidence)。
+- QEMU 与 VisionFive 2 的 ELF 入口分别为 `0x80200000` 和 `0x40200000`，VisionFive 2 FIT 内核载荷为 24972 字节。
+- 2026-11-10，VisionFive 2 V1.3B 四核使用共享 Sv39 根 `0x4021a000` 启动。正式用户程序通过 `fork/wait`、睡眠唤醒、时钟抢占和 32 轮回收。串口 1153 字节输入得到预期的 1155 字节回显。故障注入与资源耗尽的结果来自 QEMU。见 [实机启动日志](docs/lab-6-evidence/vf2-boot-2026-11-10.txt) · [实机验收结果](docs/lab-6-evidence/vf2-result-2026-11-10.json)。
 
-前阶段：[Lab 5 README](docs/lab-5-baseline.md)、[Lab 5详细报告](docs/lab-5-report.md)。
+`--extended` 会临时修改 `init`、`main`、`page`、`proc` 的源码，请在验收结束后再编辑这些文件。脚本在 `finally` 中恢复原始字节、核对 SHA-256 并重建。早期脚本在对应实验分支运行。前置文档见 [Lab 5 README](docs/lab-5-baseline.md) · [Lab 5 实验报告](docs/lab-5-report.md)。
