@@ -1,32 +1,31 @@
 # Lab 5：用户堆管理与带参数系统调用
 
-在 Lab 4 的真实 U-mode、Sv39 用户页表和通用 `ecall` 路径上，实现可反复分配、拆分和合并的用户堆。空闲区按虚拟地址排序，节点来自内核全局仓库；实际页面来自用户物理页池。
+Seele 为用户进程提供 16 MiB 的匿名私有堆。用户程序用 `mmap` 分配清零的页面，用 `munmap` 撤销映射并复用虚拟地址。地址、容量和调用编号按 Seele 接口制定。见 [实验报告](docs/lab-5-report.md) · [系统设计](design.yaml) · [堆模块规格](modules/user-heap.yaml) · [Lab 5 规格](patches/lab5.yaml)。
 
-详细原理、实现与测试见 [实验报告](docs/lab-5-report.md)。规格为 [design.yaml](design.yaml)、[堆模块合同](modules/user-heap.yaml) 和 [Lab 5 增量](patches/lab5.yaml)。课程 PDF 没有规定具体地址、容量、调用编号或配套源码，这些依据现有 Seele 接口自行设计。
+## 地址布局与分配
 
-## 实现内容
+堆区间为 `[0x3000, 0x1003000)`，共 4096 个 4 KiB 页。`heap_top` 是排他上界。PCB 的 `mmap` 指向按虚拟地址排序的空闲链表，节点保存 `begin/npages/next`。初始化时用一个节点描述整段空闲区，全局带锁仓库最多提供 128 个节点。代码、数据、栈、trapframe 和 trampoline 沿用 Lab 4 布局。
 
-- PCB 的 `mmap` 指向空闲虚拟区链表，节点记录 `begin/npages/next`；128 个节点由带锁全局仓库按需提供。
-- 分配采用首次适配，也支持严格指定页地址；覆盖前部、中部、尾部和整块分配。
-- 释放允许已分配区的连续子区间；覆盖孤立插入、左合并、右合并、双向合并。
-- 立即分配清零物理页，映射为 R/W/U、不可执行；释放清除 PTE、刷新本核 TLB、归还物理页并回收空页表。
-- 元数据和页分配失败时保留原状态；进程退出或故障统一回收剩余堆页面与链表节点。
-- 延续原有寄存器传参、`write` 缓冲区验证及用户/内核陷阱返回路径。
+1. **分配**按首次适配或指定地址查找空闲区，预留拆分节点，再分配用户物理页并映射为 R/W/U、不可执行。映射完成后更新链表，支持前部、中部、尾部和整块分配。
+2. **释放**先验证整段映射并预留必要节点，再清除 PTE、刷新本核 TLB、归还物理页并回收空页表。空闲区插入链表后与相邻区间合并。
+3. **回收**在进程退出或故障时释放剩余映射与链表节点。分配或释放失败时回滚已取得的资源，保留调用前的映射与空闲区。
 
-## 地址空间与接口
+进程由同一个 CPU 在关中断的内核上下文中修改私有页表。全局节点仓库与物理页池各有独立的锁。
 
-页大小 4096 字节，堆为 `[0x3000, 0x1003000)`，共 4096 页、16 MiB。只初始化一个描述空闲堆的节点，物理页按需立即分配。`heap_top` 表示固定堆上界；空闲链表负责复用内部空洞。代码、数据、单页用户栈、内核栈、trapframe、trampoline 布局继承 Lab 4。
+## 系统调用
 
-| 编号 | 接口 | 参数与返回 |
+`a7` 传编号，`a0–a2` 传参数，`a0` 返回有符号结果。
+
+| 编号 | 调用 | 参数与结果 |
 | --- | --- | --- |
-| 1 | write(fd, address, count) | a0/a1/a2；fd=1，最多256字节；返回字节数 |
-| 2/3/4 | getpid / ticks / exit | 继承 Lab 4 |
-| 5 | mmap(address, npages) | a0=0 首次适配，否则严格指定地址；a1=页数；返回 VA |
-| 6 | munmap(address, npages) | a0=页对齐地址，a1=页数；成功返回0 |
+| 1 | `write(fd, address, count)` | fd 1，最多 256 字节，验证完整用户缓冲区后写出 |
+| 2–4 | `getpid / ticks / exit` | 沿用 Lab 4 |
+| 5 | `mmap(address, npages)` | `address=0` 使用首次适配，其余地址请求固定位置。成功返回起始 VA |
+| 6 | `munmap(address, npages)` | 释放从页对齐地址开始、已完整映射的区间。成功返回 0 |
 
-所有调用以 a7 为编号、a0 为有符号结果。堆错误为 `-22`（零页数、非法对齐、越界、溢出、释放范围有空洞等）或 `-12`（无可用区间、物理页/页表页/节点不足）。不会覆盖已有映射；失败没有部分释放或部分分配。释放若需新节点但仓库耗尽，会返回 `-12` 并保留原映射，调用者可改为释放与现有空闲区相邻的范围。
+无效页数、地址、范围或释放区间中的空洞返回 `-22`。可用区间、物理页、页表页或节点不足返回 `-12`。若释放需要新节点而仓库已满，原映射保留，此时仍可释放能与现有空闲区相邻合并的范围。接口支持页级匿名映射，采用立即分配。
 
-## 启动与运行
+## 构建与验证
 
 ```bash
 cd ~/Work/Seele
@@ -34,7 +33,7 @@ make CONFIG=riscv64-qemu-virt-sbi build
 make CONFIG=riscv64-qemu-virt-sbi run
 ```
 
-退出：Ctrl-A，松开后按 X。正式程序先测试多页清零、跨页 write、部分释放、首次适配复用、固定地址、错误参数和256轮分配/释放，再执行原4096次寄存器往返、时钟/UART测试，最后带着3页未显式释放的堆退出，验证进程回收。
+正式用户程序验证多页清零、跨页写入、部分释放复用、固定地址、错误参数和 256 轮分配与释放。运行原有寄存器、时钟和串口检查后，进程带 3 页堆退出，由内核统一回收。按 **Ctrl-A**，松开后按 **X** 退出 QEMU。
 
 ```text
 HEAP cross-page write OK
@@ -46,11 +45,7 @@ process 1 exited: status=0 syscalls=122303 user-timer=109 user-external=5
 process resources reclaimed; kernel remains alive
 ```
 
-计数因运行时机变化。截图是另一次正式运行的 QEMU 原生 screendump；没有把日志重新绘制为截图。
-
 ![QEMU 用户堆与系统调用](pictures/lab5-user-heap.png)
-
-## 验证
 
 ```bash
 python3 tools/test_lab5.py
@@ -58,27 +53,20 @@ python3 tools/test_lab5.py --extended
 make CONFIG=riscv64-visionfive2-uboot build image
 ```
 
-- QEMU 双核严格构建运行；入口 `0x80200000`。用户堆256轮、4096次原寄存器往返和用户时钟/UART通过，退出后5777字节串口逐字节回显。
-- 独立位图模型1024步检查空闲链表、映射、权限、数据和节点计数；整堆4096页分配/释放及各拆分合并分支通过。
-- 128节点耗尽、8个堆分配失败点回滚、32次带堆生命周期、完整范围预检查通过。
-- 真实释放后 load/store 分别触发故障13/15；堆执行故障12。继承 Lab 4 的10类保护故障与10个进程创建失败点均通过，故障后内核继续服务。
-- 临时测试在 finally 中恢复、核对 SHA-256 并重建；正式 ELF 无探针符号。证据见 [docs/lab-5-evidence](docs/lab-5-evidence)。
-- VisionFive2 严格 ELF/FIT 构建和镜像识别通过，入口 `0x40200000`；本阶段未上板。
+- QEMU 双核入口为 `0x80200000`。4096 次寄存器往返及用户时钟、UART 测试通过，退出后 5777 字节回显逐字节匹配。
+- 1024 步独立位图模型比对链表、PTE、权限、数据和节点计数。另验证 4096 页整堆的分配与回收，以及各区间拆分及合并分支。
+- 128 节点耗尽、8 个堆分配失败点、32 次带堆退出和完整范围预检查通过。释放后读写分别触发 `scause=13/15`，执行堆页触发 `scause=12`。继承的 10 类保护故障与 10 个创建失败点通过。
+- VisionFive 2 验证至 ELF/FIT 构建和镜像识别，入口为 `0x40200000`。见 [验收证据](docs/lab-5-evidence)。
 
-扩展测试会短暂修改 main/proc/page/init，请勿同时编辑这些文件；原始日志在被 Git 忽略的 `build/lab5-checks/`。
+`--extended` 会临时修改 `main`、`proc`、`page`、`init` 的源码，请在验收结束后再编辑这些文件。脚本在 `finally` 中恢复原始字节、核对 SHA-256 并重建。正式 ELF 无探针符号，日志在 `build/lab5-checks/`。截图取自另一次 QEMU 运行，动态计数可有差异。
 
-## 模块与范围
+## 代码入口
 
 | 文件 | 职责 |
 | --- | --- |
-| kernel/mm/heap.c | 节点仓库、区间分配/释放/合并、堆销毁 |
-| kernel/mm/user.c | 整范围预检查、用户物理页解除映射与归还 |
-| arch/riscv64/mm/sv39.c | 空的私有中间页表回收 |
-| kernel/proc/proc.c | 创建、退出与故障的堆生命周期 |
-| kernel/proc/syscall.c | 新接口参数分派和返回值 |
-| user/init.S | 真实用户态演示及检查 |
-| tools/test_lab5.py | 主机验收、故障与失败注入、恢复 |
+| `kernel/mm/heap.c` | 节点仓库、区间分配、释放与堆销毁 |
+| `kernel/mm/user.c`、`arch/riscv64/mm/sv39.c` | 完整范围预检查、用户页解除映射与空表回收 |
+| `kernel/proc/proc.c`、`kernel/proc/syscall.c` | 进程堆生命周期、系统调用参数与返回值 |
+| `user/init.S`、`tools/test_lab5.py` | 用户态演示、主机验收与故障注入 |
 
-这是按页的匿名私有堆接口；本阶段不实现字节级 malloc/free、完整 POSIX mmap、文件映射、懒分配、brk、多进程或调度。每个地址空间仍限 owner 核运行，内核处理期间关本核中断；大请求是有界同步操作，不保证实时延迟。未来支持进程迁移或并发页表访问时，需要补充进程内存锁及远程 TLB shootdown。
-
-前一阶段文档见 [Lab 4 README归档](docs/lab-4-baseline.md) 与 [Lab 4详细报告](docs/lab-4-report.md)。
+前置实验见 [Lab 4 README](docs/lab-4-baseline.md) · [Lab 4 实验报告](docs/lab-4-report.md)。
