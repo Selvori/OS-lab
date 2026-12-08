@@ -1,119 +1,64 @@
 # Lab 3：中断异常初步
 
-本实验在 Lab 2 的物理页管理和 Sv39 内核页表基础上，建立 S-mode 陷阱处理框架，实现 UART 接收中断和基于 OpenSBI 的周期时钟中断。
+Seele 为每个 CPU 安装 S-mode 陷阱入口，接收 PLIC 路由的 UART 中断，并通过 SBI TIME 以 100 Hz 为目标频率安排本核时钟。实验在 QEMU 双核上验证了现场恢复、串口回显和关中断后的时钟恢复。见 [详细实验报告](docs/lab-3-report.md)。
 
-详细实现与验证记录见 [Lab 3 详细实验报告](docs/lab-3-report.md)。
+## 陷阱入口
 
-## 实验目标
+每核将 `stvec` 设为 Direct 模式的 `kernel_vector`。陷阱发生时，硬件记录 `sepc`、`scause` 等 CSR，并关闭本核中断。汇编入口在内核栈上建立 288 字节、16 字节对齐的陷阱帧。
 
-- 建立内核陷阱入口，完成整数寄存器现场的保存与恢复。
-- 根据 scause 区分中断原因，调用对应处理函数。
-- 配置 PLIC 和 UART，实现串口输入的中断回显。
-- 通过 SBI 设置定时事件，使每个 CPU 接收周期时钟中断。
-- 在双核环境下正确配合初始化、自旋锁和中断开关。
-
-本实验不包含用户态陷阱、进程调度、软件 IPI 和异常恢复。无法处理的陷阱输出诊断信息后停止故障 CPU。
-
-## 内核陷阱框架
-
-每个 CPU 将自己的 stvec 设置为 kernel_vector，使用 Direct 模式。发生中断后，硬件记录 sepc、scause 等状态并关闭本核中断，再跳转到汇编入口。
-
-硬件不会自动保存通用寄存器，因此 kernel_vector 在当前内核栈上建立 288 字节的陷阱帧：
-
-| 偏移 | 保存内容 |
+| 偏移（字节） | 内容 |
 | --- | --- |
-| 0–248 | x0–x31，其中 x0 槽为零，x2 保存原 sp |
-| 256 | sstatus |
-| 264 | sepc |
-| 272 | scause |
-| 280 | stval |
+| 0–248 | `x0` 至 `x31`，其中 `x0` 槽为零，`x2` 保存原 `sp` |
+| 256 | `sstatus` |
+| 264 | `sepc` |
+| 272 | `scause` |
+| 280 | `stval` |
 
-保存现场后，将陷阱帧地址传给 trap_kernel_handler。scause 最高位表示是否为中断，低位编号 5 和 9 分别对应 S-mode 时钟中断与外部中断。
+`trap_kernel_handler()` 用 `scause` 的最高位识别中断，以编号 5 和 9 分派 S-mode 时钟及外部中断。汇编恢复 CSR 和整数寄存器，普通中断沿用原 `sepc`，`sret` 按 `SPIE` 恢复中断状态。无法处理的陷阱输出诊断并停止故障核。本阶段处理内核整数上下文，返回前保持 `SIE=0`。
 
-处理结束后，汇编恢复 CSR 和整数寄存器，通过 sret 返回原执行流。恢复过程中保持 SIE=0，由 sret 根据 SPIE 恢复此前的中断状态。普通中断保留原 sepc，不统一增加 4。
-
-当前陷阱帧沿用内核栈和页表，只保存整数上下文，不支持用户栈切换、浮点/向量状态或嵌套中断。
-
-## 串口接收中断
-
-PLIC 负责将外设中断路由到 CPU。启动核设置 UART 中断优先级，各 CPU 分别配置自己的 S-mode context，使能 UART 并设置响应阈值。
+## UART 与时钟
 
 ```text
-输入字节 → UART FIFO → PLIC → kernel_vector
-        → trap_kernel_handler → plic_claim
-        → uart_intr → uart_getc → console_intr → printf
-        → plic_complete → 恢复现场 → sret
+UART FIFO → PLIC → kernel_vector → trap_kernel_handler → plic_claim
+          → uart_intr → uart_getc → console_intr → printf → plic_complete → sret
+SBI TIME → kernel_vector → trap_kernel_handler → timer_interrupt_handler
+         → 重新预约 → 本核计数加一 → sret
 ```
 
-plic_claim 读取待处理设备编号。若编号为 UART，则循环读取接收 FIFO，直到 uart_getc 返回 -1；字符经 console_intr 回显，最后执行 plic_complete，允许后续请求继续到达。双核竞争时 claim 可能返回 0，表示已无可领取的请求，此时直接返回。
+启动核配置 UART 优先级，各 CPU 设置自己的 PLIC S-mode context 和阈值。领取到 UART 请求后，处理函数读空接收 FIFO，再执行 `plic_complete()`。`plic_claim()` 返回 0 时表示没有待领取请求，可直接返回。UART 接收使用中断，发送采用轮询。`uart_getc()` 返回 0–255 的数据或 `-1` 表示无数据。控制台同步回显，输入 CR 转换为换行，输出换行使用 CRLF。MMIO 访问使用 `volatile` 与 `fence`，保证设备服务先于中断完成通知。
 
-UART 接收使用中断，发送仍采用轮询。uart_getc 返回 int，使有效字节 0–255 与无数据的 -1 区分。控制台将 CR 转换为换行，输出换行时发送 CRLF；当前没有行编辑和软件输入队列。
+每核通过 OpenSBI 的 SBI TIME 预约绝对到期时间 `time + TIMEBASE_HZ / TIMER_HZ`。`timer_ticks(cpu)` 原子读取该核已处理的次数。重新预约以当前 `time` 为基准，延迟期间错过的节拍不会补发。
 
-设备访问通过 asm/io.h 封装，使用 volatile 保证实际读写，并通过 fence 约束 UART 操作与 PLIC complete 的顺序。
+| 参数 | QEMU virt | VisionFive 2 / JH7110 |
+| --- | --- | --- |
+| UART IRQ | 10 | 32 |
+| UART 访问宽度 | 8 位 | 32 位 |
+| UART 寄存器间隔 | 1 字节 | 4 字节 |
+| PLIC S-mode context（硬件 hart ID） | 2 × hart + 1 | 2 × hart |
+| 平台 timebase | 10 MHz | 4 MHz |
+| 100 Hz 预约间隔 | 100000 | 40000 |
 
-## 时钟中断
+## 每核初始化
 
-内核运行在 S-mode，底层定时器由 OpenSBI 管理。每个 CPU 通过 SBI TIME 接口预约下一次事件，无须直接访问 CLINT，也不经过 PLIC。
+启动核初始化打印、页池、共享内核页表、PLIC 和 UART 接收，再通过 SBI HSM 启动从核。`started` 的 release/acquire 配对发布共享状态。从核等待后启用共享页表。每核安装陷阱入口、配置本地 PLIC 路由及首次 TIME 预约，设置 `sie.SEIE/STIE` 后再开启 `sstatus.SIE`。回显复用打印锁，`push_off()/pop_off()` 防止本核持锁重入，跨核互斥由自旋锁保证。
 
-```c
-TIMER_INTERVAL = TIMEBASE_HZ / TIMER_HZ;
-sbi_set_timer(csr_read(time) + TIMER_INTERVAL);
-```
+| 文件 | 职责 |
+| --- | --- |
+| `arch/riscv64/kernel_vector.S`、`arch/riscv64/include/asm/trap.h` | 保存与恢复现场、定义陷阱帧偏移 |
+| `arch/riscv64/trap.c`、`arch/riscv64/timer.c`、`arch/riscv64/boot/sbi.c` | 安装入口、分发中断、预约时钟 |
+| `drivers/irq/plic.c`、`drivers/serial/uart16550.c`、`kernel/lib/console.c` | 中断路由、串口收发和回显 |
+| `arch/riscv64/include/asm/io.h`、`kernel/main.c` | MMIO 顺序与启动流程 |
 
-SBI 接收绝对到期时间。当前目标频率为 100 Hz：QEMU 的 time 计数频率为 10 MHz，对应间隔 100000；VisionFive2 为 4 MHz，对应间隔 40000。
-
-```text
-定时事件到期 → OpenSBI → S-mode 时钟中断
-            → kernel_vector → trap_kernel_handler
-            → timer_interrupt_handler
-            → 预约下一次事件、本核 ticks 加一 → sret
-```
-
-周期性由每次处理后重新预约实现。timer_ticks(cpu) 查询指定 CPU 已处理的中断次数，采用原子操作支持跨核读取。发生处理延迟时，不补发错过的节拍，因此计数不能直接作为精确运行时间。
-
-## 启动流程与多核同步
-
-```text
-_entry → start → arch_early_init → main
-  启动核：print_init → page_allocator_init → kernel_vm_init
-          → kernel_vm_activate → trap_kernel_inithart
-          → plic_init → uart_rx_intr_enable
-          → SBI HSM 启动从核 → release-store started
-  从核：acquire-load started → kernel_vm_activate → trap_kernel_inithart
-  每核：plic_inithart → timer_inithart
-        → 设置 sie.SEIE/STIE → 开启 sstatus.SIE → arch_park
-```
-
-started 的 release/acquire 配合保证从核能够使用已完成的共享初始化结果。各 CPU 随后分别配置自己的陷阱入口、中断路由和定时事件，最后开启中断。
-
-串口回显复用打印锁。自旋锁提供跨核互斥，push_off/pop_off 防止持锁期间发生本核中断重入。释放锁时先解锁再恢复中断；在中断处理器内调用 printf 不会提前开启中断。
-
-## 代码结构
-
-```text
-arch/riscv64/kernel_vector.S       陷阱入口、现场保存与恢复
-arch/riscv64/include/asm/trap.h     陷阱帧布局与偏移定义
-arch/riscv64/trap.c                每核入口初始化与中断分发
-arch/riscv64/timer.c               SBI 时钟预约与每核计数
-arch/riscv64/boot/sbi.c            SBI 调用封装
-arch/riscv64/include/asm/io.h       MMIO 访问与顺序约束
-drivers/irq/plic.c                 PLIC 配置、claim 与 complete
-drivers/serial/uart16550.c         UART 接收与发送
-kernel/lib/console.c               控制台回显
-kernel/main.c                      全局与每核初始化流程
-```
-
-## 构建和运行
+## 构建与验证
 
 ```bash
 cd ~/Work/Seele
 make CONFIG=riscv64-qemu-virt-sbi build
 make CONFIG=riscv64-qemu-virt-sbi run
+make CONFIG=riscv64-visionfive2-uboot build
 ```
 
-退出 QEMU：先按 Ctrl-A，松开后按 X。
-
-运行时两个 CPU 均输出时钟和串口就绪信息，输入字符后可以看到回显。启动核与输出先后顺序可能不同。
+两核各输出下列就绪信息，输入字符可观察回显。按 **Ctrl-A**，松开后按 **X** 退出 QEMU。
 
 ```text
 cpu 0 SBI timer ready: 100 Hz
@@ -122,23 +67,6 @@ cpu 1 SBI timer ready: 100 Hz
 cpu 1 UART external interrupt route ready
 ```
 
-## 实验结果
-
-- QEMU 5.1.0 双核构建与运行通过，ELF 入口保持为 0x80200000。
-- 两核均能够处理时钟中断，串口输入能够正常回显。
-- 陷阱现场恢复、连续输入、多核并发和关中断后恢复测试通过。
-- UART、时钟与打印、页分配同时运行时未发现本轮测试中的死锁或数据错误。
-- 临时测试代码已恢复，正式版本重新构建运行通过。
-- VisionFive2 ELF 构建通过；FIT 镜像和开发板运行尚未验证。
-
-## 平台说明
-
-| 参数 | QEMU virt | VisionFive2/JH7110 |
-| --- | --- | --- |
-| UART IRQ | 10 | 32 |
-| UART 访问宽度 | 8 位 | 32 位 |
-| UART 寄存器间隔 | 1 字节 | 4 字节 |
-| PLIC S-context | 2×hart+1 | 2×hart |
-| time 计数频率 | 10 MHz | 4 MHz |
-
-平台配置使用真实 hart ID 计算 PLIC context。当前 timebase 为平台常量，尚未解析设备树获取频率。同步回显适用于本次教学实验，未保证持续满速硬件输入下的无丢字能力。
+- QEMU 5.1.0 双核启动，ELF 入口为 `0x80200000`。正式版本回显 5777 字节，逐字节匹配。双核时钟计数从 `[36,36]` 增至 `[336,336]`，空闲时继续递增。[UART 与时钟记录](docs/lab-3-evidence/2026-10-10-uart-timer.txt)
+- 临时探针通过现场恢复、锁和中断开关、双核并发页分配及打印检查。恢复源码后重新构建运行。[并发测试结果](docs/lab-3-evidence/2026-10-09-multicore.json) · [正式启动日志](docs/lab-3-evidence/2026-10-10-make-run.txt)
+- 本分支验证至 VisionFive 2 ELF 构建。FIT 与板端运行属于后续分支的验收范围。
